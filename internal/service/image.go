@@ -6,11 +6,15 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"mime"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,7 +34,13 @@ type ImageService struct {
 	config *config.Config
 	root   string
 	mu     sync.Mutex
+
+	referenceMu    sync.Mutex
+	protectedPaths map[string]struct{}
+	protectedAt    time.Time
 }
+
+var ErrProtectedImage = errors.New("image is referenced by a canvas")
 
 type StoredImage struct {
 	Rel     string
@@ -230,6 +240,13 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 	path, err := s.path(rel)
 	if err != nil {
 		return false, err
+	}
+	protected, err := s.protectedImagePaths(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := protected[normalizeImagePath(rel)]; ok {
+		return false, ErrProtectedImage
 	}
 	removed := false
 	if os.Remove(path) == nil {
@@ -441,10 +458,19 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	}
 	items = pngs
 	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
+	protected, err := s.protectedImagePaths(ctx)
+	if err != nil {
+		return nil, err
+	}
 	removed, freed := 0, int64(0)
+	skipped := 0
 	for _, item := range items {
 		if free+freed/1024/1024 >= targetMB {
 			break
+		}
+		if _, ok := protected[normalizeImagePath(item.rel)]; ok {
+			skipped++
+			continue
 		}
 		if !dryRun {
 			if thumbnail, err := s.thumbnailPath(item.rel); err == nil {
@@ -460,18 +486,23 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	if !dryRun {
 		s.cleanupEmptyDirs()
 	}
-	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "dry_run": dryRun}, nil
+	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "protected": skipped, "dry_run": dryRun}, nil
 }
 func (s *ImageService) CleanupExpired(ctx context.Context) error {
 	if err := os.MkdirAll(s.root, 0755); err != nil {
 		return err
 	}
 	cutoffTime := time.Now().Add(-time.Duration(s.config.Image.RetentionDays) * 24 * time.Hour)
-	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
+	protected, err := s.protectedImagePaths(ctx)
+	if err != nil {
+		return err
+	}
+	err = filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoffTime) {
+		rel, _ := filepath.Rel(s.root, path)
+		if err == nil && !info.IsDir() && info.ModTime().Before(cutoffTime) && !isProtectedImagePath(filepath.ToSlash(rel), protected) {
 			return os.Remove(path)
 		}
 		return nil
@@ -492,6 +523,143 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 		s.cleanupEmptyDirs()
 	}
 	return err
+}
+
+func (s *ImageService) protectedImagePaths(ctx context.Context) (map[string]struct{}, error) {
+	urlValue := strings.TrimSpace(s.config.Image.ReferenceProtectionURL)
+	if urlValue == "" {
+		return map[string]struct{}{}, nil
+	}
+	cacheTTL := time.Duration(s.config.Image.ReferenceProtectionCacheSecs) * time.Second
+	if cacheTTL <= 0 {
+		cacheTTL = time.Minute
+	}
+	s.referenceMu.Lock()
+	if s.protectedPaths != nil && time.Since(s.protectedAt) < cacheTTL {
+		result := clonePaths(s.protectedPaths)
+		s.referenceMu.Unlock()
+		return result, nil
+	}
+	s.referenceMu.Unlock()
+
+	timeout := time.Duration(s.config.Image.ReferenceProtectionTimeoutSecs) * time.Second
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	requestContext, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestContext, http.MethodGet, urlValue, nil)
+	if err != nil {
+		return nil, fmt.Errorf("invalid image reference protection URL: %w", err)
+	}
+	if secret := strings.TrimSpace(s.config.Image.ReferenceProtectionSecret); secret != "" {
+		request.Header.Set("Authorization", "Bearer "+secret)
+		request.Header.Set("X-Canvas-Internal-Secret", secret)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("read image reference protection list: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("read image reference protection list: HTTP %s", response.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read image reference protection response: %w", err)
+	}
+	paths, err := parseProtectedImagePaths(body)
+	if err != nil {
+		return nil, err
+	}
+	s.referenceMu.Lock()
+	s.protectedPaths = paths
+	s.protectedAt = time.Now()
+	result := clonePaths(paths)
+	s.referenceMu.Unlock()
+	return result, nil
+}
+
+func parseProtectedImagePaths(body []byte) (map[string]struct{}, error) {
+	var list []string
+	if err := json.Unmarshal(body, &list); err == nil {
+		return normalizeProtectedImagePaths(list), nil
+	}
+	var payload struct {
+		Paths      []string `json:"paths"`
+		References []struct {
+			Path string `json:"path"`
+			URL  string `json:"url"`
+		} `json:"references"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("invalid image reference protection response: %w", err)
+	}
+	list = append(list, payload.Paths...)
+	for _, reference := range payload.References {
+		if reference.Path != "" {
+			list = append(list, reference.Path)
+		} else if reference.URL != "" {
+			list = append(list, reference.URL)
+		}
+	}
+	return normalizeProtectedImagePaths(list), nil
+}
+
+func normalizeProtectedImagePaths(values []string) map[string]struct{} {
+	result := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if normalized := normalizeImagePath(value); normalized != "" && isImagePath(normalized) {
+			result[normalized] = struct{}{}
+		}
+	}
+	return result
+}
+
+func normalizeImagePath(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if parsed, err := url.Parse(value); err == nil && parsed.IsAbs() {
+		value = parsed.Path
+	}
+	value = filepath.ToSlash(filepath.Clean(filepath.FromSlash(value)))
+	value = strings.TrimPrefix(value, "./")
+	value = strings.TrimPrefix(value, "/")
+	if value == "images" {
+		return ""
+	}
+	if strings.HasPrefix(value, "images/") {
+		value = strings.TrimPrefix(value, "images/")
+	} else if index := strings.Index(value, "/images/"); index >= 0 {
+		value = value[index+len("/images/"):]
+	}
+	return value
+}
+
+func isProtectedImagePath(path string, protected map[string]struct{}) bool {
+	normalized := normalizeImagePath(path)
+	if _, ok := protected[normalized]; ok {
+		return true
+	}
+	if strings.HasSuffix(normalized, "_thumbnail.png") {
+		original := strings.TrimSuffix(normalized, "_thumbnail.png")
+		for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp"} {
+			if _, ok := protected[original+ext]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func clonePaths(values map[string]struct{}) map[string]struct{} {
+	result := make(map[string]struct{}, len(values))
+	for path := range values {
+		result[path] = struct{}{}
+	}
+	return result
 }
 
 func (s *ImageService) path(rel string) (string, error) {

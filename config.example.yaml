@@ -79,6 +79,14 @@ image:
   codex_image_model: gpt-image-2.6
   # 图片本地剩余容量不足下的阈值（MB）
   min_free_mb: 500
+  # 画布引用保护清单接口。留空则不启用外部引用保护
+  reference_protection_url: ""
+  # 引用清单接口的 Bearer 密钥
+  reference_protection_secret: ""
+  # 请求引用清单接口的超时时间（秒）
+  reference_protection_timeout_secs: 5
+  # 引用清单缓存时间（秒）
+  reference_protection_cache_secs: 60
   # 图片存储配置
   storage:
     # 是否启用图片二次落地

@@ -96,6 +96,10 @@ func (h *ImageHandler) delete(c *gin.Context) {
 		return
 	}
 	removed, err := h.service.DeleteMatching(c.Request.Context(), body.Paths, body.Query, body.StartDate, body.EndDate, body.All)
+	if errors.Is(err, service.ErrProtectedImage) {
+		writeError(c, http.StatusConflict, err)
+		return
+	}
 	writeResult(c, gin.H{"removed": removed}, err)
 }
 func (h *ImageHandler) zip(c *gin.Context) {

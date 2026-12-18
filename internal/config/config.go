@@ -44,16 +44,23 @@ type AccountSettings struct {
 }
 
 type ImageSettings struct {
-	RetentionDays          int          `yaml:"retention_days" json:"retention_days"`
-	PollTimeoutSeconds     int          `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
-	PollIntervalSeconds    float64      `yaml:"poll_interval_secs" json:"poll_interval_secs"`
-	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
-	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
-	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
-	CodexModel             string       `yaml:"codex_model" json:"codex_model"`
-	CodexImageModel        string       `yaml:"codex_image_model" json:"codex_image_model"`
-	MinFreeMB              int          `yaml:"min_free_mb" json:"min_free_mb"`
-	Storage                ImageStorage `yaml:"storage" json:"storage"`
+	RetentionDays          int     `yaml:"retention_days" json:"retention_days"`
+	PollTimeoutSeconds     int     `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
+	PollIntervalSeconds    float64 `yaml:"poll_interval_secs" json:"poll_interval_secs"`
+	PollInitialWaitSeconds float64 `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
+	AccountConcurrency     int     `yaml:"account_concurrency" json:"account_concurrency"`
+	AccountRetries         int     `yaml:"account_retries" json:"account_retries"`
+	CodexModel             string  `yaml:"codex_model" json:"codex_model"`
+	CodexImageModel        string  `yaml:"codex_image_model" json:"codex_image_model"`
+	MinFreeMB              int     `yaml:"min_free_mb" json:"min_free_mb"`
+	// ReferenceProtectionURL returns image paths that are still referenced by
+	// an external canvas. The endpoint is optional and is only queried when it
+	// is configured.
+	ReferenceProtectionURL         string       `yaml:"reference_protection_url" json:"reference_protection_url"`
+	ReferenceProtectionSecret      string       `yaml:"reference_protection_secret" json:"-"`
+	ReferenceProtectionTimeoutSecs int          `yaml:"reference_protection_timeout_secs" json:"reference_protection_timeout_secs"`
+	ReferenceProtectionCacheSecs   int          `yaml:"reference_protection_cache_secs" json:"reference_protection_cache_secs"`
+	Storage                        ImageStorage `yaml:"storage" json:"storage"`
 }
 
 type ImageStorage struct {
@@ -99,7 +106,7 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, ReferenceProtectionTimeoutSecs: 5, ReferenceProtectionCacheSecs: 60, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -292,4 +299,3 @@ func preserveClearance(current any, incoming any) any {
 	delete(clearance, "has_cf_clearance")
 	return next
 }
-
