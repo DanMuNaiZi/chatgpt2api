@@ -23,6 +23,7 @@ func NewImageHandler(service *service.ImageService) *ImageHandler {
 func (h *ImageHandler) RegisterPublic(router *gin.Engine) {
 	router.GET("/images/*path", h.image)
 	router.GET("/image-thumbnails/*path", h.thumbnail)
+	router.GET("/videos/*path", h.video)
 }
 func (h *ImageHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/images", h.list)
@@ -73,7 +74,7 @@ func (h *ImageHandler) thumbnail(c *gin.Context) {
 	c.File(path)
 }
 func (h *ImageHandler) list(c *gin.Context) {
-	items, err := h.service.List(c.Request.Context(), requestBaseURL(c), c.Query("query"), c.Query("start_date"), c.Query("end_date"))
+	items, err := h.service.List(c.Request.Context(), requestBaseURL(c), c.Query("query"), c.Query("start_date"), c.Query("end_date"), c.Query("kind"), c.Query("model"))
 	groups := []gin.H{}
 	grouped := map[string][]map[string]any{}
 	order := []string{}
@@ -171,4 +172,15 @@ type DeleteImagesRequest struct {
 }
 type DownloadImagesRequest struct {
 	Paths []string `json:"paths" binding:"required"`
+}
+
+func (h *ImageHandler) video(c *gin.Context) {
+	rel := strings.TrimPrefix(c.Param("path"), "/")
+	if rel == "" || strings.Contains(rel, "..") {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	path := "data/videos/" + rel
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.File(path)
 }

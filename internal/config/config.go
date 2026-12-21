@@ -24,7 +24,8 @@ type Config struct {
 	Account        AccountSettings `yaml:"account" json:"account"`
 	Image          ImageSettings   `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	Cache          CacheSettings   
+	Muse           MuseSettings    `yaml:"muse" json:"muse"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
@@ -93,6 +94,14 @@ type CacheSettings struct {
 	DropAdjacentDuplicates bool `yaml:"drop_adjacent_duplicates" json:"drop_adjacent_duplicates"`
 	DropAssistantHistory   bool `yaml:"drop_assistant_history" json:"drop_assistant_history"`
 }
+
+type MuseSettings struct {
+	Enabled      bool   `yaml:"enabled" json:"enabled"`
+	BaseURL      string `yaml:"base_url" json:"base_url"`
+	APIKey       string `yaml:"api_key" json:"-"`
+	VideoRetDays int    `yaml:"video_retention_days" json:"video_retention_days"`
+}
+
 
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -215,7 +224,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return nil, err
 	}
-	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
+	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache, c.Muse = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache, current.Muse
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB

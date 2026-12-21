@@ -21,6 +21,7 @@ type File struct {
 	RemoteURL   string `gorm:"type:text;not null"`
 	Width       *int
 	Height      *int
+	Model       string `gorm:"size:255;not null;default:''"`
 	CreatedAt   string `gorm:"size:32;not null;index"`
 }
 

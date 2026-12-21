@@ -1102,6 +1102,18 @@
 
         <div class="row row-wrap">
           <ui-date class="gallery-range" mode="range" placeholder="创建日期" x-model="range" @input="load()"></ui-date>
+          <select class="select select-sm gallery-filter-select" x-model="kindFilter" @change="page=1; load()">
+            <option value="">全部类型</option>
+            <option value="image">图片</option>
+            <option value="video">视频</option>
+          </select>
+          <select class="select select-sm gallery-filter-select" x-model="modelFilter" @change="page=1; load()"
+            :disabled="!modelOptions.length">
+            <option value="">全部模型</option>
+            <template x-for="m in modelOptions" :key="m">
+              <option :value="m" x-text="m"></option>
+            </template>
+          </select>
           <span class="spacer"></span>
           <div class="tabs tabs-box tabs-sm" role="tablist">
             <button type="button" role="tab" class="tab" :class="{ 'tab-active': view === 'card' }" @click="view = 'card'">卡片</button>
@@ -1134,10 +1146,15 @@
               <div class="gallery-card vstack vstack-sm" :class="{ selected: selected.includes(item.rel) }">
                 <div class="gallery-media">
                   <button type="button" class="thumb gallery-thumb" aria-label="预览" @click="preview(item)">
-                    <img :src="item.thumbnail_url" alt="" loading="lazy" @error="$el.src !== item.url && ($el.src = item.url)">
+                    <template x-if="item.kind === 'video' || (item.content_type || '').startsWith('video/')">
+                      <div class="gallery-video-thumb"><ui-icon name="play-circle"></ui-icon></div>
+                    </template>
+                    <template x-if="item.kind !== 'video' && !(item.content_type || '').startsWith('video/')">
+                      <img :src="item.thumbnail_url" alt="" loading="lazy" @error="$el.src !== item.url && ($el.src = item.url)">
+                    </template>
                   </button>
                   <input type="checkbox" class="checkbox checkbox-sm gallery-check" :checked="selected.includes(item.rel)" aria-label="选择" @change="toggle([item.rel], $event.target.checked)">
-                  <span class="gallery-meta num" x-text="$bytes(item.size) + ' · ' + item.width + ' × ' + item.height"></span>
+                  <span class="gallery-meta num" x-text="item.kind === 'video' ? (item.model || 'video') + ' · ' + $bytes(item.size) : $bytes(item.size) + ' · ' + item.width + ' × ' + item.height"></span>
                 </div>
                 <div class="row">
                   <span class="grow truncate text-xs text-muted num" x-text="item.created_at"></span>

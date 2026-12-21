@@ -1492,6 +1492,8 @@ Alpine.data("gallery", () => ({
   loading: true,
   busy: "",
   range: [],
+  kindFilter: "",
+  modelFilter: "",
   view: "card",
   page: 1,
   size: 12,
@@ -1505,11 +1507,15 @@ Alpine.data("gallery", () => ({
 
   get filters() {
     const [start_date, end_date] = this.range;
-    return { start_date, end_date };
+    return { start_date, end_date, kind: this.kindFilter || undefined, model: this.modelFilter || undefined };
   },
 
   get filtered() {
-    return Boolean(this.range.length);
+    return Boolean(this.range.length) || Boolean(this.kindFilter) || Boolean(this.modelFilter);
+  },
+
+  get modelOptions() {
+    return [...new Set(this.items.map(item => item.model).filter(Boolean))].sort();
   },
 
   get paged() {
@@ -1527,7 +1533,8 @@ Alpine.data("gallery", () => ({
   async load() {
     this.loading = true;
     try {
-      const [list, storage] = await Promise.all([api(`/api/images?${new URLSearchParams(Object.entries(this.filters).filter(([, value]) => value))}`), api("/api/images/storage")]);
+      const params = new URLSearchParams(Object.entries(this.filters).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+      const [list, storage] = await Promise.all([api(`/api/images?${params}`), api("/api/images/storage")]);
       this.items = list.items;
       this.storage = storage;
       this.selected = this.selected.filter((rel) => list.items.some((item) => item.rel === rel));

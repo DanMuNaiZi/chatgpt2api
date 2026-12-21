@@ -153,58 +153,63 @@ func (s *ImageService) LocalPath(rel string) (string, error) {
 	return path, nil
 }
 
-func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string) ([]map[string]any, error) {
+func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string, kindFilter string, modelFilter string) ([]map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	items, err := s.repo.Files(ctx, "image")
+	kind := kindFilter
+	if kind == "" { kind = "image" }
+	items, err := s.repo.Files(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
-	indexed := map[string]repository.File{}
-	for _, item := range items {
-		if isImagePath(item.Path) {
-			indexed[item.Path] = item
+	// 视频等非图片资源由任务完成时主动注册，不需要扫描本地目录。
+	if kind == "image" {
+		indexed := map[string]repository.File{}
+		for _, item := range items {
+			if isImagePath(item.Path) {
+				indexed[item.Path] = item
+			}
 		}
-	}
-	local, err := s.localImages()
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range local {
-		if _, ok := indexed[file.rel]; ok {
-			continue
-		}
-		item := localFile(file.rel, file.path, file.info)
-		if err := s.repo.SaveFile(ctx, item); err != nil {
+		local, err := s.localImages()
+		if err != nil {
 			return nil, err
 		}
-		indexed[file.rel] = item
-	}
-	items = items[:0]
-	for rel, item := range indexed {
-		_, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(rel)))
-		hasLocal := err == nil
-		if !hasLocal && !item.WebDAV {
-			if err := s.repo.DeleteFile(ctx, rel); err != nil {
-				return nil, err
+		for _, file := range local {
+			if _, ok := indexed[file.rel]; ok {
+				continue
 			}
-			delete(indexed, rel)
-			continue
-		}
-		storage := "local"
-		if item.WebDAV {
-			storage = "webdav"
-		}
-		if hasLocal && item.WebDAV {
-			storage = "both"
-		}
-		if item.Local != hasLocal || item.Storage != storage {
-			item.Local, item.Storage = hasLocal, storage
+			item := localFile(file.rel, file.path, file.info)
 			if err := s.repo.SaveFile(ctx, item); err != nil {
 				return nil, err
 			}
+			indexed[file.rel] = item
 		}
-		items = append(items, item)
+		items = items[:0]
+		for rel, item := range indexed {
+			_, err := os.Stat(filepath.Join(s.root, filepath.FromSlash(rel)))
+			hasLocal := err == nil
+			if !hasLocal && !item.WebDAV {
+				if err := s.repo.DeleteFile(ctx, rel); err != nil {
+					return nil, err
+				}
+				delete(indexed, rel)
+				continue
+			}
+			storage := "local"
+			if item.WebDAV {
+				storage = "webdav"
+			}
+			if hasLocal && item.WebDAV {
+				storage = "both"
+			}
+			if item.Local != hasLocal || item.Storage != storage {
+				item.Local, item.Storage = hasLocal, storage
+				if err := s.repo.SaveFile(ctx, item); err != nil {
+					return nil, err
+				}
+			}
+			items = append(items, item)
+		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
 	result := []map[string]any{}
@@ -217,11 +222,19 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
 			continue
 		}
-		imageURL := strings.TrimSuffix(apiBase, "/") + "/images/" + item.Path
-		if public != "" {
-			imageURL = strings.TrimSuffix(public, "/") + "/" + item.Path
+		if modelFilter != "" && item.Model != modelFilter {
+			continue
 		}
-		result = append(result, map[string]any{"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name, "date": item.Date, "size": item.Size, "content_type": item.ContentType, "storage": item.Storage, "local": item.Local, "webdav": item.WebDAV, "remote_url": item.RemoteURL, "width": item.Width, "height": item.Height, "created_at": item.CreatedAt, "url": imageURL, "thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path})
+		var imageURL string
+		if item.Kind == "video" {
+			imageURL = strings.TrimSuffix(apiBase, "/") + "/videos/" + item.Path
+		} else {
+			imageURL = strings.TrimSuffix(apiBase, "/") + "/images/" + item.Path
+			if public != "" {
+				imageURL = strings.TrimSuffix(public, "/") + "/" + item.Path
+			}
+		}
+		result = append(result, map[string]any{"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name, "date": item.Date, "size": item.Size, "content_type": item.ContentType, "storage": item.Storage, "local": item.Local, "webdav": item.WebDAV, "remote_url": item.RemoteURL, "width": item.Width, "height": item.Height, "model": item.Model, "created_at": item.CreatedAt, "url": imageURL, "thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path})
 	}
 	return result, nil
 }

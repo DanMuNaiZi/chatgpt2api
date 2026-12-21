@@ -18,6 +18,7 @@ func (h *TaskHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/tasks", h.list)
 	router.POST("/tasks/image-generation", h.imageGeneration)
 	router.POST("/tasks/image-edit", h.imageEdit)
+	router.POST("/tasks/video-generation", h.videoGeneration)
 }
 
 func (h *TaskHandler) list(c *gin.Context) {
@@ -69,6 +70,22 @@ func (h *TaskHandler) imageEdit(c *gin.Context) {
 	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, request.HistoryID, request.TurnID, "image_edit")
 	writeTask(c, item, err)
 }
+func (h *TaskHandler) videoGeneration(c *gin.Context) {
+	var body VideoGenerationRequest
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请填写视频描述"))
+		return
+	}
+	item, err := h.service.SubmitVideo(c.Request.Context(), identity(c), service.VideoRequest{
+		Prompt:   body.Prompt,
+		Model:    body.Model,
+		Size:     body.Size,
+		Duration: body.Duration,
+		BaseURL:  requestBaseURL(c),
+	})
+	writeTask(c, item, err)
+}
+
 func writeTask(c *gin.Context, item repository.Task, err error) {
 	if errors.Is(err, service.ErrTooManyTasks) {
 		writeError(c, http.StatusTooManyRequests, err)
@@ -98,4 +115,11 @@ type ImageGenerationRequest struct {
 	Count     int    `json:"n"`
 	Size      string `json:"size"`
 	Quality   string `json:"quality"`
+}
+
+type VideoGenerationRequest struct {
+	Prompt   string `json:"prompt" binding:"required"`
+	Model    string `json:"model"`
+	Size     string `json:"size"`
+	Duration int    `json:"duration"`
 }
