@@ -269,7 +269,7 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 
 func (s *ImageService) DeleteMatching(ctx context.Context, paths []string, query string, startDate string, endDate string, all bool) (int, error) {
 	if all {
-		items, err := s.List(ctx, "", query, startDate, endDate)
+		items, err := s.List(ctx, "", query, startDate, endDate, "", "")
 		if err != nil {
 			return 0, err
 		}
