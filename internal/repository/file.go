@@ -9,7 +9,7 @@ import (
 
 type File struct {
 	ID          int64  `gorm:"primaryKey"`
-	Path        string `gorm:"size:1024;not null;uniqueIndex"`
+	Path        string `gorm:"size:767;not null;uniqueIndex"`
 	Kind        string `gorm:"size:32;not null;index"`
 	Name        string `gorm:"size:255;not null"`
 	Date        string `gorm:"size:10;not null;index"`
