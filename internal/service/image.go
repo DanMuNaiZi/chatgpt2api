@@ -43,7 +43,7 @@ func NewImageService(repo *repository.Repository, config *config.Config) *ImageS
 	return &ImageService{repo: repo, config: config, root: filepath.Join("data", "images")}
 }
 
-func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (StoredImage, error) {
+func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string, model ...string) (StoredImage, error) {
 	digest := md5.Sum(data)
 	now := time.Now()
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
@@ -80,7 +80,11 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	modelName := ""
+	if len(model) > 0 {
+		modelName = model[0]
+	}
+	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, Model: modelName, CreatedAt: now.Format("2006-01-02 15:04:05")}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
