@@ -7,24 +7,40 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 // museVideoRequest 是提交到 muse2api /v1/videos/generations 的请求体。
 type museVideoRequest struct {
-	Prompt   string `json:"prompt"`
-	Model    string `json:"model,omitempty"`
-	Size     string `json:"size,omitempty"`
-	Duration int    `json:"duration,omitempty"`
+	Prompt         string `json:"prompt"`
+	Model          string `json:"model,omitempty"`
+	Size           string `json:"size,omitempty"`
+	Duration       int    `json:"duration,omitempty"`
+	VideoMode      string `json:"video_mode,omitempty"`
+	AspectRatio    string `json:"aspect_ratio,omitempty"`
+	Resolution     string `json:"resolution,omitempty"`
+	Extra          string `json:"extra,omitempty"`
+	Image          any    `json:"image,omitempty"`
+	Images         []any  `json:"images,omitempty"`
+	Videos         []any  `json:"videos,omitempty"`
+	Audios         []any  `json:"audios,omitempty"`
+	Files          []any  `json:"files,omitempty"`
+	ImageURL       any    `json:"image_url,omitempty"`
+	ReferenceImage string `json:"reference_image,omitempty"`
 }
 
 // museVideoTaskResp 是提交后和轮询时都返回的结构。
 type museVideoTaskResp struct {
 	ID       string         `json:"id"`
+	TaskID   string         `json:"task_id"`
 	Status   string         `json:"status"`
 	Progress int            `json:"progress"`
 	Error    *museTaskError `json:"error"`
 	Output   *museOutput    `json:"output"`
+	Video    *museOutput    `json:"video"`
+	Result   *museOutput    `json:"result"`
+	URL      string         `json:"url"`
 }
 
 type museOutput struct {
@@ -33,6 +49,29 @@ type museOutput struct {
 
 type museTaskError struct {
 	Message string `json:"message"`
+}
+
+func (t museVideoTaskResp) taskID() string {
+	if t.ID != "" {
+		return t.ID
+	}
+	return t.TaskID
+}
+
+func (t museVideoTaskResp) resultURL() string {
+	if t.Output != nil && t.Output.URL != "" {
+		return t.Output.URL
+	}
+	if t.URL != "" {
+		return t.URL
+	}
+	if t.Video != nil && t.Video.URL != "" {
+		return t.Video.URL
+	}
+	if t.Result != nil {
+		return t.Result.URL
+	}
+	return ""
 }
 
 // museClient 是轻量 HTTP 客户端，对接 muse2api。
@@ -44,7 +83,7 @@ type museClient struct {
 
 func newMuseClient(baseURL, apiKey string) *museClient {
 	return &museClient{
-		baseURL: baseURL,
+		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
 		http:    &http.Client{Timeout: 30 * time.Second},
 	}

@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -180,7 +181,11 @@ func (h *ImageHandler) video(c *gin.Context) {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	path := "data/videos/" + rel
+	mediaRoot := os.Getenv("MUSE2API_MEDIA_DIR")
+	if mediaRoot == "" {
+		mediaRoot = filepath.Join("data", "videos")
+	}
+	path := filepath.Join(mediaRoot, filepath.FromSlash(rel))
 	c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	c.File(path)
 }

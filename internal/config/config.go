@@ -24,12 +24,12 @@ type Config struct {
 	Account        AccountSettings `yaml:"account" json:"account"`
 	Image          ImageSettings   `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings   
-	Muse           MuseSettings    `yaml:"muse" json:"muse"`
-	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
-	Port           string          `yaml:"-" json:"-"`
-	Bind           string          `yaml:"-" json:"-"`
-	Version        string          `yaml:"-" json:"-"`
+	Cache          CacheSettings
+	Muse           MuseSettings `yaml:"muse" json:"muse"`
+	MaxUploadMB    int64        `yaml:"max_upload_mb" json:"max_upload_mb"`
+	Port           string       `yaml:"-" json:"-"`
+	Bind           string       `yaml:"-" json:"-"`
+	Version        string       `yaml:"-" json:"-"`
 	path           string
 	raw            map[string]any
 	mu             sync.RWMutex
@@ -102,7 +102,6 @@ type MuseSettings struct {
 	VideoRetDays int    `yaml:"video_retention_days" json:"video_retention_days"`
 }
 
-
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -126,6 +125,25 @@ func Load(path string) (*Config, error) {
 	}
 	if value := os.Getenv("CHATGPT2API_AUTH_KEY"); value != "" {
 		cfg.APIKey = value
+	}
+	if value := strings.TrimSpace(os.Getenv("MUSE2API_BASE_URL")); value != "" {
+		cfg.Muse.BaseURL = value
+	}
+	if value := os.Getenv("MUSE2API_API_KEY"); value != "" {
+		cfg.Muse.APIKey = value
+	} else if value := os.Getenv("MUSE2API_KEY"); value != "" {
+		cfg.Muse.APIKey = value
+	}
+	if value := strings.TrimSpace(os.Getenv("MUSE2API_ENABLED")); value != "" {
+		switch strings.ToLower(value) {
+		case "1", "true", "yes", "on":
+			cfg.Muse.Enabled = true
+		case "0", "false", "no", "off":
+			cfg.Muse.Enabled = false
+		}
+	}
+	if cfg.Muse.Enabled && cfg.Muse.BaseURL == "" {
+		cfg.Muse.BaseURL = "http://127.0.0.1:18610"
 	}
 	if value := os.Getenv("PORT"); value != "" {
 		cfg.Port = value
@@ -301,4 +319,3 @@ func preserveClearance(current any, incoming any) any {
 	delete(clearance, "has_cf_clearance")
 	return next
 }
-

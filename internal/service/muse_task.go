@@ -21,11 +21,22 @@ const (
 
 // VideoRequest 是视频生成请求参数。
 type VideoRequest struct {
-	Prompt   string
-	Model    string
-	Size     string
-	Duration int
-	BaseURL  string
+	Prompt         string
+	Model          string
+	Size           string
+	Duration       int
+	VideoMode      string
+	AspectRatio    string
+	Resolution     string
+	Extra          string
+	Image          any
+	Images         []any
+	Videos         []any
+	Audios         []any
+	Files          []any
+	ImageURL       any
+	ReferenceImage string
+	BaseURL        string
 }
 
 func (s *TaskService) SubmitVideo(ctx context.Context, identity Identity, request VideoRequest) (repository.Task, error) {
@@ -56,6 +67,19 @@ func (s *TaskService) SubmitVideo(ctx context.Context, identity Identity, reques
 	return item, nil
 }
 
+func normalizeMuseVideoDuration(duration int) int {
+	if duration == 0 {
+		return 0
+	}
+	if duration < 4 {
+		return 4
+	}
+	if duration > 30 {
+		return 30
+	}
+	return duration
+}
+
 func (s *TaskService) runVideo(identity Identity, task repository.Task, request VideoRequest) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -68,17 +92,32 @@ func (s *TaskService) runVideo(identity Identity, task repository.Task, request 
 
 	// 提交生成任务
 	submitted, err := client.submitVideo(ctx, museVideoRequest{
-		Prompt:   request.Prompt,
-		Model:    task.Model,
-		Size:     request.Size,
-		Duration: request.Duration,
+		Prompt:         request.Prompt,
+		Model:          task.Model,
+		Size:           request.Size,
+		Duration:       normalizeMuseVideoDuration(request.Duration),
+		VideoMode:      request.VideoMode,
+		AspectRatio:    request.AspectRatio,
+		Resolution:     request.Resolution,
+		Extra:          request.Extra,
+		Image:          request.Image,
+		Images:         request.Images,
+		Videos:         request.Videos,
+		Audios:         request.Audios,
+		Files:          request.Files,
+		ImageURL:       request.ImageURL,
+		ReferenceImage: request.ReferenceImage,
 	})
 	if err != nil {
 		s.failVideoTask(ctx, task, started, err.Error())
 		return
 	}
 
-	taskID := submitted.ID
+	taskID := submitted.taskID()
+	if taskID == "" {
+		s.failVideoTask(ctx, task, started, "视频任务提交成功但未返回任务编号")
+		return
+	}
 	timeout := muséDefaultTimeout
 	if s.config.Muse.VideoRetDays > 0 {
 		// 复用 VideoRetDays 仅做保留天数，timeout 固定
@@ -117,11 +156,12 @@ func (s *TaskService) runVideo(identity Identity, task repository.Task, request 
 			s.failVideoTask(ctx, task, started, msg)
 			return
 		case "succeeded", "completed", "success":
-			if status.Output == nil || status.Output.URL == "" {
+			videoURL := status.resultURL()
+			if videoURL == "" {
 				s.failVideoTask(ctx, task, started, "视频生成完成但无结果 URL")
 				return
 			}
-			s.saveVideoResult(ctx, task, started, client, status.Output.URL, request.BaseURL)
+			s.saveVideoResult(ctx, task, started, client, videoURL, request.BaseURL)
 			return
 		}
 		// running / processing / queued — 继续等待
@@ -129,7 +169,7 @@ func (s *TaskService) runVideo(identity Identity, task repository.Task, request 
 }
 
 func (s *TaskService) saveVideoResult(ctx context.Context, task repository.Task, started time.Time, client *museClient, videoURL string, baseURL string) {
-	// 下载视频文件到本地 data/videos/
+	// 下载视频文件到统一 Muse 媒体目录，避免与号池媒体再保存一份。
 	data, err := client.fetchBytes(ctx, videoURL)
 	if err != nil {
 		s.failVideoTask(ctx, task, started, "视频下载失败: "+err.Error())
@@ -139,7 +179,11 @@ func (s *TaskService) saveVideoResult(ctx context.Context, task repository.Task,
 	now := time.Now()
 	ext := ".mp4"
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), "video_"+now.Format("150405")+"_"+strconv.FormatInt(task.ID, 10)+ext))
-	localPath := filepath.Join("data", "videos", filepath.FromSlash(rel))
+	mediaRoot := os.Getenv("MUSE2API_MEDIA_DIR")
+	if mediaRoot == "" {
+		mediaRoot = filepath.Join("data", "videos")
+	}
+	localPath := filepath.Join(mediaRoot, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 		s.failVideoTask(ctx, task, started, "创建目录失败: "+err.Error())
 		return

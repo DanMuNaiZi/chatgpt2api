@@ -8,3 +8,7 @@ config.yaml
 docs
 assets
 README.md
+.github
+node_modules
+__pycache__
+*.pyc

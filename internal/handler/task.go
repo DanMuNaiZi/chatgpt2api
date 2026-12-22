@@ -77,11 +77,22 @@ func (h *TaskHandler) videoGeneration(c *gin.Context) {
 		return
 	}
 	item, err := h.service.SubmitVideo(c.Request.Context(), identity(c), service.VideoRequest{
-		Prompt:   body.Prompt,
-		Model:    body.Model,
-		Size:     body.Size,
-		Duration: body.Duration,
-		BaseURL:  requestBaseURL(c),
+		Prompt:         body.Prompt,
+		Model:          body.Model,
+		Size:           body.Size,
+		Duration:       body.Duration,
+		VideoMode:      body.VideoMode,
+		AspectRatio:    body.AspectRatio,
+		Resolution:     body.Resolution,
+		Extra:          body.Extra,
+		Image:          body.Image,
+		Images:         body.Images,
+		Videos:         body.Videos,
+		Audios:         body.Audios,
+		Files:          body.Files,
+		ImageURL:       body.ImageURL,
+		ReferenceImage: body.ReferenceImage,
+		BaseURL:        requestBaseURL(c),
 	})
 	writeTask(c, item, err)
 }
@@ -118,8 +129,19 @@ type ImageGenerationRequest struct {
 }
 
 type VideoGenerationRequest struct {
-	Prompt   string `json:"prompt" binding:"required"`
-	Model    string `json:"model"`
-	Size     string `json:"size"`
-	Duration int    `json:"duration"`
+	Prompt         string `json:"prompt" binding:"required"`
+	Model          string `json:"model"`
+	Size           string `json:"size"`
+	Duration       int    `json:"duration"`
+	VideoMode      string `json:"video_mode"`
+	AspectRatio    string `json:"aspect_ratio"`
+	Resolution     string `json:"resolution"`
+	Extra          string `json:"extra"`
+	Image          any    `json:"image"`
+	Images         []any  `json:"images"`
+	Videos         []any  `json:"videos"`
+	Audios         []any  `json:"audios"`
+	Files          []any  `json:"files"`
+	ImageURL       any    `json:"image_url"`
+	ReferenceImage string `json:"reference_image"`
 }

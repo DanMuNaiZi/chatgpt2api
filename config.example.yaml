@@ -96,6 +96,17 @@ image:
     # 图片公开访问基础 URL
     public_base_url: ""
 
+# Muse 视频服务配置
+muse:
+  # 单容器部署时设为 true，并将 base_url 指向容器内的 Muse 服务
+  enabled: false
+  # 可通过 MUSE2API_BASE_URL 环境变量覆盖
+  base_url: http://127.0.0.1:18610
+  # 可通过 MUSE2API_API_KEY 环境变量覆盖
+  api_key: ""
+  # 视频文件保留天数，0 表示不按天自动清理
+  video_retention_days: 0
+
 # 对话补全缓存配置
 chat_completion_cache:
   # 是否启用缓存
