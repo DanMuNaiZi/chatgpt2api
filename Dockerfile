@@ -43,6 +43,7 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages -r muse2api/re
     && rm -f /etc/nginx/sites-enabled/default
 
 COPY docker/nginx.conf /etc/nginx/nginx.conf
+RUN nginx -t -c /etc/nginx/nginx.conf
 COPY docker/supervisord.conf /etc/supervisor/conf.d/chatgpt2api.conf
 COPY docker/start.sh /usr/local/bin/chatgpt2api-start
 RUN chmod 0755 /usr/local/bin/chatgpt2api-start
