@@ -41,8 +41,10 @@ class MySQLStore(Store):
         if self.store_key and AESGCM is None:
             raise RuntimeError("设置 MUSE2API_STORE_KEY 后需要 cryptography 依赖")
         self.db = self._connect(database_url)
-        super().__init__(cfg)
+        # Create the schema before Store.__init__. Store initialization can
+        # normalize legacy account state and invoke persistence hooks.
         self._ensure_schema()
+        super().__init__(cfg)
         self._import_legacy_once()
         self._load_from_mysql()
 
