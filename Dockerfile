@@ -51,5 +51,10 @@ RUN chmod 0755 /usr/local/bin/chatgpt2api-start
 VOLUME ["/app/data"]
 EXPOSE 80
 
+HEALTHCHECK --interval=5s --timeout=8s --start-period=60s --retries=6 \
+    CMD curl --fail --silent --show-error --connect-timeout 1 --max-time 3 http://127.0.0.1/version >/dev/null \
+        && curl --fail --silent --show-error --connect-timeout 1 --max-time 3 http://127.0.0.1/muse/healthz >/dev/null \
+        || exit 1
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/local/bin/chatgpt2api-start"]
