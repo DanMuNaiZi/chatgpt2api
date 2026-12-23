@@ -36,6 +36,8 @@ import hashlib
 import json
 import logging
 import os
+import secrets
+import tempfile
 import re
 import queue
 import threading
@@ -49,12 +51,13 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
-from config import CFG
+from config import API_KEY_FROM_ENV, CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
-                    REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
+                    REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
+                    MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import MuseDeliveryError, MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
 from mysql_store import build_store
 from store import (
@@ -76,6 +79,7 @@ log = logging.getLogger("muse2api")
 # Muse media-backend outages ("视频服务过载（503）") are retried; see _run_generation_locked.
 BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
 QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
+DELIVERY_RETRIES = max(0, int(os.environ.get("MUSE2API_DELIVERY_RETRIES", "1")))
 BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
 BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 # While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
@@ -203,7 +207,8 @@ class AccountPoolManager:
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
                 timeout: float | None = 60.0, record_use: bool = True,
-                kind: str | None = None, extra_exclude: set[str] | None = None) -> dict:
+                kind: str | None = None, extra_exclude: set[str] | None = None,
+                avoid_proxies: set[str] | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         extra = set(extra_exclude or ())
         with self.cond:
@@ -216,6 +221,8 @@ class AccountPoolManager:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if kind == "video" and self.store.is_video_cooling(acc):
+                        raise MuseQuotaExhaustedError("指定账号的视频处于冷却中，请稍后再试")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -231,6 +238,8 @@ class AccountPoolManager:
                     )
                     if kind is not None:
                         pick_kw["kind"] = kind
+                    if avoid_proxies:
+                        pick_kw["avoid_proxies"] = avoid_proxies
                     acc = self.store.pick_account(**pick_kw)
                     if acc:
                         self.busy_accounts.add(acc["id"])
@@ -239,13 +248,26 @@ class AccountPoolManager:
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                # Busy leases may free up; IDs excluded for this attempt never will.
+                if not account_id and extra and all(a["id"] in extra for a in live):
+                    raise MuseGenerationError("本次任务没有其他可用账号")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
                     earliest = self.store.earliest_video_cooldown(extra)
                     if earliest and earliest > int(time.time()):
-                        mins = max(1, int((earliest - time.time()) / 60))
-                        wake = time.strftime("%H:%M", time.localtime(earliest))
+                        now_s = int(time.time())
+                        left = max(60, earliest - now_s)
+                        wake = self.store.format_cooldown_wake(earliest, now_s)
+                        if left >= 86400:
+                            days = round(left / 86400, 1)
+                            span = f"约 {days} 天后"
+                        elif left >= 3600:
+                            hrs = round(left / 3600, 1)
+                            span = f"约 {hrs} 小时后"
+                        else:
+                            mins = max(1, int(left / 60))
+                            span = f"约 {mins} 分钟后"
                         raise MuseQuotaExhaustedError(
-                            f"当前可用账号的 24 小时视频额度均在冷却中，最早约 {mins} 分钟后（{wake}）自动恢复"
+                            f"当前可用账号的视频额度均在冷却中，最早{span}（{wake}）可重试，实际额度以 Muse 为准"
                         )
                     raise MuseQuotaExhaustedError("暂无未冷却的可用视频账号，请稍后再试或导入新账号")
 
@@ -621,6 +643,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
     video_mode: str | None = None
     size: str | None = None
@@ -1155,6 +1178,23 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """按请求秒数动态分配单段视频生成时限（未显式传 req.timeout 时生效）：
+    - <=12s 短段：至少 420s（7 分钟），卡单快速换号；
+    - 13~20s 中段：至少 600s（10 分钟）；
+    - 21~30s 长段：至少 840s（14 分钟），避免 30s + 多参考图在 7~10 分钟渲染冲线前被误杀。
+    若管理员在环境变量显式把 MUSE2API_VIDEO_TIMEOUT 设得更高，则取两者较大值。"""
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    return max(tier, base) if base > 420 else tier
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
     if "video" not in kinds:
@@ -1179,7 +1219,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
@@ -1401,7 +1441,7 @@ def _idle_account_count(kind: str | None = None) -> int:
 def _hedge_error(errors: list[BaseException]) -> BaseException:
     """Report the failure that tells the caller the most."""
     real = [e for e in errors if not isinstance(e, MuseCancelledError)] or errors
-    for kind in (MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError):
+    for kind in (MuseModelRefusalError, MuseAttachmentRejectedError, MuseQuotaExhaustedError, MuseServiceBusyError):
         for exc in real:
             if isinstance(exc, kind):
                 return exc
@@ -1493,6 +1533,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             _generation_callback(on_queue, queued)
 
     tried_ids: set[str] = set()
+    tried_proxies: set[str] = set()
     cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
@@ -1501,30 +1542,38 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         if on_acquired:
             on_acquired()
         # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
-        # instant failovers onto fresh accounts; global 503 gets BUSY_RETRIES after a pause.
-        attempt_limit, busy_used, quota_used, attempt, first_busy = 2, 0, 0, -1, None
+        # instant failovers onto fresh accounts; unacknowledged gateway delivery gets
+        # DELIVERY_RETRIES extra failover preferring a different proxy exit; global 503
+        # gets BUSY_RETRIES after a pause.
+        attempt_limit, busy_used, quota_used, delivery_used, attempt, first_busy = 2, 0, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            region_hit = (not account_id) and _is_region_video_refusal(last_exc, kind)
+            delivery_hit = isinstance(last_exc, MuseDeliveryError)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
                 busy_used += 1
                 attempt_limit += 1
-            if quota_hit and not account_id and quota_used < QUOTA_RETRIES:
+            if (quota_hit or region_hit) and not account_id and quota_used < QUOTA_RETRIES:
                 quota_used += 1
+                attempt_limit += 1
+            if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
+                delivery_used += 1
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
             if cancelled():
                 raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
+            # Region-specific video unavailability is per-account/per-exit, so fail over when unpinned.
+            if (isinstance(last_exc, (MuseModelRefusalError, MuseAttachmentRejectedError)) and not region_hit) or time.monotonic() >= deadline:
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if quota_hit and deadline - time.monotonic() < 60:
+            if (quota_hit or region_hit or delivery_hit) and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
@@ -1540,11 +1589,13 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if old_id:
                     if not busy:
                         tried_ids.add(old_id)
+                        tried_proxies.add(store._account_proxy_key(cur_acc))
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
                     alt = lease(rotate=True, force_rotate=True, kind=kind,
-                                extra_exclude=None if busy else tried_ids)
+                                extra_exclude=None if busy else tried_ids,
+                                avoid_proxies=None if busy else tried_proxies)
                 except (MuseAuthError, MuseGenerationError) as lease_err:
                     raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
                 cur_acc = alt
@@ -1552,6 +1603,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     break
                 if quota_hit:
                     log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
+                elif region_hit:
+                    log.info("【地区换号】原账号 %s 所在出口不支持视频生成（已冷却），自动切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
+                elif delivery_hit:
+                    log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 _bind_account_proxy(cur_acc)
@@ -1576,7 +1633,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 if kind == "video":
-                    store.record_video_success(cur_acc["id"])
+                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
@@ -1589,7 +1646,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 on_error(str(last_exc))
         # A retry that only ran out of time says less than the outage that caused it.
         if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
-                                                                 MuseAuthError)):
+                                                                 MuseAttachmentRejectedError, MuseAuthError)):
             raise first_busy
         raise last_exc
     finally:
@@ -1597,6 +1654,14 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             ACCOUNT_POOL.release(cur_acc.get("id"))
         engine.close_current_page()
         _clear_account_proxy()
+
+
+def _is_region_video_refusal(exc: BaseException | None, kind: str = "video") -> bool:
+    return (
+        kind == "video"
+        and isinstance(exc, MuseModelRefusalError)
+        and store.is_region_video_reason(str(exc))
+    )
 
 
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video") -> Exception:
@@ -1611,15 +1676,32 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
         if kind == "video":
-            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
-            log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
-                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            weekly = str(exc).startswith("视频周额度已耗尽") or store.is_weekly_video_quota_reason(str(exc))
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="weekly" if weekly else "quota")
+            wake_str = store.format_cooldown_wake(until)
+            kind_label = "7天" if weekly else "24h"
+            log.warning("【额度冷却】账号 %s 触发 %s 视频额度上限，已自动冷却至 %s",
+                        cur_acc["id"], kind_label, wake_str)
         else:
             store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}")
         try:
             engine.reset_thread()
         except Exception:
             pass
+        return exc
+    if _is_region_video_refusal(exc, kind):
+        until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="region")
+        wake_str = store.format_cooldown_wake(until)
+        log.warning("【地区冷却】账号 %s 视频通道返回地区限制，已暂停视频调度至 %s",
+                    cur_acc["id"], wake_str)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if isinstance(exc, MuseDeliveryError):
+        store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+        engine.close_current_page()
         return exc
     if isinstance(exc, MuseGenerationError):
         if kind == "video" and "等待生成超时" in str(exc):
@@ -1899,6 +1981,20 @@ async def images_edits(request: Request, _=Depends(auth)):
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    live_video_accounts = [
+        a for a in store.accounts
+        if a.get("enabled", True) and a.get("cookies") and a.get("ok") is not False
+    ]
+    if live_video_accounts and not store.has_non_cooling_video_account():
+        earliest = store.earliest_video_cooldown()
+        now_s = int(time.time())
+        if earliest and earliest > now_s:
+            wake = store.format_cooldown_wake(earliest, now_s)
+            detail = f"无可用渠道：当前可用账号的视频额度均在冷却中，最早于 {wake} 自动恢复"
+        else:
+            detail = "无可用渠道：暂无未冷却的可用视频账号，请稍后再试或导入新账号"
+        raise HTTPException(503, detail=detail)
+
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
     kinds = _reference_kinds(ref_images)
@@ -1906,7 +2002,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         ref_images, kinds = videos_first(ref_images, kinds)
 
     prompt = build_video_prompt(req, kinds)
-    timeout = req.timeout or CFG.video_timeout
+    req_dur = req.duration if req.duration is not None else req.seconds
+    timeout = req.timeout or default_video_timeout(req_dur, CFG.video_timeout)
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
@@ -1926,7 +2023,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
-                              url=vurl,
+                              video_completed_at=res.get("video_completed_at"), url=vurl,
                               video={"url": vurl},
                               result={"url": vurl,
                                       "filename": res["filename"],
@@ -2655,6 +2752,9 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
                                note="代理已修改，请重新测试")
+                if store.is_region_video_reason(str(existing.get("video_cooldown_reason") or "")):
+                    changes.update(video_cooldown_until=0, video_cooldown_reason="",
+                                   video_cooldown_cleared_at=int(time.time()))
                 receipt = _PROXY_TEST_RECEIPTS.get(aid)
                 if (proxy and receipt and 0 <= time.monotonic() - receipt["at"] <= _PROXY_TEST_RECEIPT_TTL
                         and receipt["identity"] == _proxy_test_identity(proxy, existing.get("cookies"))):
@@ -2886,14 +2986,69 @@ def get_apikey(_=Depends(auth)):
             "media_url": f"{base}/v1/media/{{name}}" if base else "/v1/media/{name}"}
 
 
+_KEY_LOCK = threading.Lock()
+
+
+def _data_key_file():
+    if os.getenv("MUSE2API_DOCKER") == "1":
+        return os.path.join(CFG.data_dir, "muse2api.key")
+    return None
+
+
+def _save_api_key(key: str):
+    path = _data_key_file()
+    if path is None:
+        _persist_env("MUSE2API_KEY", key)
+        return
+    _atomic_secret(path, key + "\n")
+
+
+def _atomic_secret(path: str, contents: str):
+    # mkstemp creates a private file before any secret is written.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".muse2api-key-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(contents)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _init_api_key():
+    if API_KEY_FROM_ENV:
+        return
+    path = _data_key_file()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = f.read().strip()
+        except FileNotFoundError:
+            pass
+        else:
+            if not saved or "\n" in saved:
+                raise RuntimeError("持久化 API Key 文件无效，请恢复备份或显式配置 MUSE2API_KEY")
+            CFG.api_key = saved
+            return
+    if not CFG.api_key or path:
+        key = CFG.api_key or "m2a_" + secrets.token_hex(24)
+        _save_api_key(key)
+        CFG.api_key = key
+        log.info("API Key 已保存至 %s，请在服务器本地查看", path or os.path.join(CFG.base_dir, ".env"))
+
+
 @app.post("/admin/apikey/rotate")
 def rotate_apikey(_=Depends(auth)):
-    """生成新的 API Key，写入 .env 并立即生效（不用重启）。"""
-    import secrets
-    new_key = "m2a_" + secrets.token_hex(24)
-    old = CFG.api_key
-    CFG.api_key = new_key
-    _persist_env("MUSE2API_KEY", new_key)
+    """Publish the new key only after its durable write succeeds."""
+    if API_KEY_FROM_ENV and _data_key_file():
+        raise HTTPException(409, "密钥由部署环境指定，请修改 MUSE2API_KEY 后重建容器或重启服务")
+    with _KEY_LOCK:
+        new_key = "m2a_" + secrets.token_hex(24)
+        old = CFG.api_key
+        _save_api_key(new_key)
+        CFG.api_key = new_key
     return {"ok": True, "api_key": new_key, "previous": old,
             "message": "已生成新 Key 并立即生效；旧 Key 已失效，请更新下游项目"}
 
@@ -2913,10 +3068,7 @@ def _persist_env(key: str, value: str):
             found = True
     if not found:
         lines.append(f"{key}={value}")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).strip() + "\n")
-    os.replace(tmp, path)
+    _atomic_secret(path, "\n".join(lines).strip() + "\n")
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -3342,10 +3494,68 @@ def _read_env_key(key: str) -> str:
             for ln in f.read().splitlines():
                 s = ln.strip()
                 if s.startswith(key + "="):
-                    return s.split("=", 1)[1].strip()
+                    return s.split("=", 1)[1].strip().strip("'\"")
     except OSError:
         pass
     return ""
+
+
+def _github_update_transport(token: str = "") -> tuple[str, str, int]:
+    """Return (mirror_prefix, http_proxy, timeout_sec) scoped strictly to the GitHub updater."""
+    raw_prefix = (
+        _read_env_key("MUSE2API_GITHUB_PROXY_PREFIX")
+        or _read_env_key("GITHUB_PROXY_PREFIX")
+    ).strip()
+    prefix = raw_prefix.rstrip("/") if raw_prefix.startswith(("http://", "https://")) else ""
+    allow_token = (
+        _read_env_key("MUSE2API_GITHUB_PROXY_ALLOW_TOKEN") == "1"
+        or _read_env_key("GITHUB_PROXY_ALLOW_TOKEN") == "1"
+    )
+    if prefix and token and not allow_token:
+        # Never forward GITHUB_TOKEN or private repo URLs to third-party public mirrors by default.
+        prefix = ""
+    update_proxy = (
+        _read_env_key("MUSE2API_GITHUB_UPDATE_PROXY")
+        or _read_env_key("GITHUB_UPDATE_PROXY")
+    ).strip()
+    try:
+        timeout = max(4, int(_read_env_key("MUSE2API_GITHUB_TIMEOUT") or "12"))
+    except ValueError:
+        timeout = 12
+    return prefix, update_proxy, timeout
+
+
+def _github_update_get(url: str, *, token: str = "", timeout: int | None = None,
+                       headers: dict | None = None, params: dict | None = None):
+    """Fetch a GitHub update URL with optional updater-only proxy or mirror prefix (with direct fallback)."""
+    import requests
+    prefix, update_proxy, default_timeout = _github_update_transport(token=token)
+    req_timeout = timeout if timeout is not None else default_timeout
+    base_kw: dict[str, Any] = {"timeout": req_timeout}
+    if params is not None:
+        base_kw["params"] = params
+    if update_proxy:
+        base_kw["proxies"] = {"http": update_proxy, "https": update_proxy}
+    if prefix:
+        mirror_headers = dict(headers or {})
+        if not (
+            _read_env_key("MUSE2API_GITHUB_PROXY_ALLOW_TOKEN") == "1"
+            or _read_env_key("GITHUB_PROXY_ALLOW_TOKEN") == "1"
+        ):
+            mirror_headers.pop("Authorization", None)
+        mirror_kw = dict(base_kw)
+        if mirror_headers:
+            mirror_kw["headers"] = mirror_headers
+        try:
+            resp = requests.get(f"{prefix}/{url}", **mirror_kw)
+            if getattr(resp, "status_code", 200) < 400:
+                return resp
+        except Exception:
+            pass
+    direct_kw = dict(base_kw)
+    if headers is not None:
+        direct_kw["headers"] = headers
+    return requests.get(url, **direct_kw)
 
 
 def _read_local_version() -> dict:
@@ -3396,7 +3606,6 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     now = time.time()
     if not force and _UPDATE_CACHE["data"] and now - _UPDATE_CACHE["ts"] < 90:
         return _UPDATE_CACHE["data"]
-    import requests
     from urllib.parse import quote
     local = _read_local_version()
     local_version = str(local.get("version") or "unknown")
@@ -3421,9 +3630,9 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        response = requests.get(
+        response = _github_update_get(
             f"https://api.github.com/repos/{REPO_SLUG}/commits",
-            params={"sha": REPO_REF, "per_page": 5}, headers=headers, timeout=6)
+            token=token, params={"sha": REPO_REF, "per_page": 5}, headers=headers)
         response.raise_for_status()
         raw_commits = response.json()
         remote_commit = raw_commits[0]["sha"] if raw_commits else ""
@@ -3438,9 +3647,9 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         errors.append("远端提交读取失败")
     # Pin release notes and version to the same commit as the reported remote SHA.
     try:
-        response = requests.get(
+        response = _github_update_get(
             f"https://raw.githubusercontent.com/{REPO_SLUG}/{quote(remote_commit or REPO_REF, safe='')}/version.json",
-            timeout=6)
+            token=token)
         response.raise_for_status()
         remote = response.json()
         remote_version = str(remote.get("version") or "")
@@ -3470,16 +3679,27 @@ def _upgrade_from_github_sync() -> dict:
         raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
     if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks.values()):
         raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
-    import requests
     import tarfile
     target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
     if not re.fullmatch(r"[0-9a-f]{40}", target):
         raise HTTPException(502, "无法确认远端目标提交，未执行更新")
+    token = _read_env_key("GITHUB_TOKEN")
+    prefix, update_proxy, _ = _github_update_transport(token=token)
     upgraded_via = ""
     try:
-        _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
-        for command in (["fetch", "origin", REPO_REF],
-                        ["checkout", "-f", target, "--", "."],
+        _ensure_git_repo(token)
+        fetch_opts: list[str] = []
+        if update_proxy:
+            fetch_opts.extend(["-c", f"http.proxy={update_proxy}", "-c", f"https.proxy={update_proxy}"])
+        if prefix:
+            fetch_opts.extend(["-c", f"url.{prefix}/https://github.com/.insteadOf=https://github.com/"])
+        fetch_res = _git([*fetch_opts, "fetch", "origin", REPO_REF], timeout=45)
+        if fetch_res.returncode != 0 and prefix:
+            # Mirror git smart-HTTP failed; retry direct origin once before falling back to tarball.
+            direct_opts = ["-c", f"http.proxy={update_proxy}", "-c", f"https.proxy={update_proxy}"] if update_proxy else []
+            fetch_res = _git([*direct_opts, "fetch", "origin", REPO_REF], timeout=45)
+        fetch_res.check_returncode()
+        for command in (["checkout", "-f", target, "--", "."],
                         ["reset", "--mixed", target]):
             result = _git(command, timeout=45)
             result.check_returncode()
@@ -3487,7 +3707,9 @@ def _upgrade_from_github_sync() -> dict:
     except Exception as exc:
         log.warning("Git 更新未完成，尝试固定提交归档 (%s)", type(exc).__name__)
     if not upgraded_via:
-        response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
+        response = _github_update_get(
+            f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}",
+            token=token, timeout=60)
         if response.status_code != 200:
             raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
@@ -3590,12 +3812,7 @@ async def _startup():
             store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
-    if not CFG.api_key:
-        import secrets
-        new_key = "m2a_" + secrets.token_hex(24)
-        CFG.api_key = new_key
-        _persist_env("MUSE2API_KEY", new_key)
-        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+    _init_api_key()
     asyncio.create_task(_keepalive_loop())
 
 

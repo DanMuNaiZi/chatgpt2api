@@ -11,9 +11,10 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /chatgpt2api .
 
 FROM debian:bookworm-slim AS app
 
-ARG MUSE2API_BUILD_SHA
+ARG MUSE2API_BUILD_SHA=8cf30a576a2c21d9a21daf4c28e4ae8d7bf9bea0
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    MUSE2API_BUILD_SHA=$MUSE2API_BUILD_SHA \
     MUSE2API_HOME=/app/data/muse \
     MUSE2API_DATA_DIR=/app/data/muse/data \
     MUSE2API_MEDIA_DIR=/app/data/muse-media \

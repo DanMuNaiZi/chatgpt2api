@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -244,11 +245,46 @@ class Store:
             return len(self.accounts) != n
 
     VIDEO_WINDOW_SEC = 86400
+    VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
+    VIDEO_REGION_COOLDOWN_SEC = 12 * 3600  # 命中账号/出口地区不支持视频生成时冷却 12 小时（改代理自动解除）
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # 至少冷却 30 分钟
-    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 单次最长冷却 6 小时后自动复探
+    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 普通 24h 额度单次最长冷却 6 小时后自动复探
     VIDEO_QUOTA_BUFFER_SEC = 300         # 超过 24h 最旧记录再多留 5 分钟缓冲
     VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 新号偶发超时冷却 20 分钟
     VIDEO_TIMEOUT_HIGH_USAGE = 25        # 24h 已跑 >=25 条再超时视为大概率额度满
+
+    _WEEKLY_QUOTA_RE = re.compile(
+        r"(?:过去|最近|近|滚动)?\s*7\s*天|一周|本周|每周|"
+        r"(?:past|last|rolling)\s*7\s*days?|\b7[\s-]*days?\b|\bweekly\b",
+        re.I,
+    )
+    _QUOTA_TEXT_RE = re.compile(
+        r"额度已达|达(?:到)?[^。！？!?\n]{0,16}上限|额度[^。！？!?\n]{0,12}(?:耗尽|用完|用尽|上限|已满|不足)|"
+        r"限额|耗尽|用完|limit\s*(?:reached|已用完|用完)|quota\s*(?:exhausted|exceeded|reached)",
+        re.I,
+    )
+
+    @classmethod
+    def is_weekly_video_quota_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._WEEKLY_QUOTA_RE.search(reason))
+
+    _REGION_VIDEO_RE = re.compile(
+        r"(?:国家|(?:所在|当前)[^。！？!?\n]{0,8}地区)[^。！？!?\n]{0,28}(?:不支持|不提供|不可用|暂不支持|未开放|无法使用)|"
+        r"返回(?:了)?地区限制|地区(?:受限|限制)|"
+        r"\b(?:country|region)\b[^.\n]{0,48}\b(?:not\s+(?:supported|available)|unavailable|unsupported|restricted)\b|"
+        r"\b(?:not\s+(?:supported|available)|unavailable)\s+in\s+(?:your\s+|this\s+)?(?:country|region)\b",
+        re.I,
+    )
+
+    @classmethod
+    def is_region_video_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._REGION_VIDEO_RE.search(reason))
+
+    @staticmethod
+    def format_cooldown_wake(until: int, now: int | None = None) -> str:
+        cur = int(now if now is not None else time.time())
+        fmt = "%m-%d %H:%M" if (until - cur) >= 20 * 3600 else "%H:%M"
+        return time.strftime(fmt, time.localtime(until))
 
     @classmethod
     def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
@@ -287,7 +323,7 @@ class Store:
                 for a in self.accounts
             )
 
-    def record_video_success(self, aid: str):
+    def record_video_success(self, aid: str) -> int:
         with _LOCK:
             now = int(time.time())
             for a in self.accounts:
@@ -301,6 +337,7 @@ class Store:
                     a["video_timeout_streak"] = 0
                     break
             self._persist_accounts()
+            return now
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
@@ -313,7 +350,14 @@ class Store:
                 a["video_timestamps"] = vts
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
-                if mode == "quota":
+                is_weekly = (mode == "weekly") or (mode == "quota" and self.is_weekly_video_quota_reason(reason))
+                if mode == "region":
+                    until = now + self.VIDEO_REGION_COOLDOWN_SEC
+                elif is_weekly:
+                    streak = int(a.get("video_quota_streak") or 0) + 1
+                    a["video_quota_streak"] = streak
+                    until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
@@ -336,8 +380,15 @@ class Store:
 
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
-                wake_str = time.strftime("%H:%M", time.localtime(until))
-                tag = "额度冷却" if mode == "quota" else "超时冷却"
+                wake_str = self.format_cooldown_wake(int(until), now)
+                if mode == "region":
+                    tag = "地区受限冷却"
+                elif is_weekly:
+                    tag = "7天额度冷却"
+                elif mode == "quota":
+                    tag = "额度冷却"
+                else:
+                    tag = "超时冷却"
                 a["ok"] = True
                 a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
                 a["checked_at"] = now
@@ -369,7 +420,7 @@ class Store:
         with _LOCK:
             now = int(time.time())
             cutoff = now - self.VIDEO_WINDOW_SEC
-            by_acc_ok: dict[str, list[int]] = {}
+            by_acc_ok: dict[str, list[tuple[int, int]]] = {}
             by_acc_latest: dict[str, dict] = {}
             tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
             for t in tasks_iter:
@@ -378,41 +429,67 @@ class Store:
                 aid = t.get("account")
                 if not aid:
                     continue
-                ts = int(t.get("created_at") or 0)
+                created = int(t.get("created_at") or 0)
+                ts = int(t.get("video_completed_at") or t.get("updated_at") or created)
                 st = t.get("status")
                 if st == "completed" and ts > cutoff:
-                    by_acc_ok.setdefault(aid, []).append(ts)
+                    by_acc_ok.setdefault(aid, []).append((ts, created))
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
                 if st == "failed" and any(ign in err_s for ign in ("服务重启中断", "已取消", "另一路并行生成已先出片")):
                     continue
                 prev = by_acc_latest.get(aid)
-                if prev is None or ts > int(prev.get("created_at") or 0):
+                if prev is None or ts > int(prev.get("video_completed_at") or prev.get("updated_at") or prev.get("created_at") or 0):
                     by_acc_latest[aid] = t
 
             changed = False
             for a in self.accounts:
                 aid = a["id"]
                 existing = self._prune_video_ts(a, now)
-                merged = list(existing)
-                for ts in sorted(by_acc_ok.get(aid, [])):
-                    if not any(abs(ts - x) <= 5 for x in merged):
-                        merged.append(ts)
-                merged.sort()
+                # Match each success once. Older versions also seeded created_at.
+                # Preserve unrelated events and distinct jobs finishing the same second.
+                successes = sorted(by_acc_ok.get(aid, []))
+                merged = [end for end, _ in successes]
+                unmatched = list(existing)
+                for end in merged:
+                    if end in unmatched:
+                        unmatched.remove(end)
+                    else:
+                        # Pre-1.6.18 completion was recorded just before updated_at.
+                        near = next((v for v in reversed(unmatched) if end - 5 <= v < end), None)
+                        if near is not None:
+                            unmatched.remove(near)
+                for end, start in successes:
+                    if start < end - 5 and start in unmatched and start not in merged:
+                        unmatched.remove(start)
+                merged = sorted(merged + unmatched)
                 if merged != (a.get("video_timestamps") or []):
                     a["video_timestamps"] = merged
                     changed = True
 
+                cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
+                cur_until = int(a.get("video_cooldown_until") or 0)
+
                 latest = by_acc_latest.get(aid)
                 if latest and latest.get("status") == "failed":
                     fts = int(latest.get("updated_at") or latest.get("created_at") or 0)
-                    cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
-                    cur_until = int(a.get("video_cooldown_until") or 0)
                     err_txt = str(latest.get("error") or "")
-                    if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
-                        is_quota = any(k in err_txt for k in ("额度", "耗尽", "用完", "限额", "quota", "limit reached"))
-                        is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                    weekly = err_txt.startswith("视频周额度已耗尽")
+                    is_quota = weekly or (bool(self._QUOTA_TEXT_RE.search(err_txt)) and "已恢复" not in err_txt)
+                    is_weekly = weekly or (is_quota and self.is_weekly_video_quota_reason(err_txt))
+                    is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                    if is_weekly and now - fts <= self.VIDEO_WEEKLY_COOLDOWN_SEC and fts > cleared_at:
+                        until = fts + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                        if until > now and cur_until < until - 60:
+                            a["video_cooldown_until"] = int(until)
+                            a["video_cooldown_reason"] = err_txt[:200]
+                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                            wake_str = self.format_cooldown_wake(int(until), now)
+                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                            cur_until = int(until)
+                            changed = True
+                    elif now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         if is_quota or is_hi_timeout:
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
                             until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
@@ -421,15 +498,45 @@ class Store:
                                 a["video_cooldown_until"] = int(until)
                                 a["video_cooldown_reason"] = err_txt[:200]
                                 a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
-                                wake_str = time.strftime("%H:%M", time.localtime(until))
+                                wake_str = self.format_cooldown_wake(int(until), now)
                                 a["note"] = f"⏳ 视频额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                                cur_until = int(until)
                                 changed = True
+
+                # 某些任务在换号后不会留下对应的失败记录。若账号自身已记录
+                # 7 天额度冷却原因，启动恢复时补足剩余冷却时间。
+                saved_reason = str(a.get("video_cooldown_reason") or "")
+                checked_at = int(a.get("checked_at") or 0)
+                if (saved_reason and self.is_weekly_video_quota_reason(saved_reason)
+                        and self._QUOTA_TEXT_RE.search(saved_reason)
+                        and checked_at > cleared_at
+                        and now - checked_at <= self.VIDEO_WEEKLY_COOLDOWN_SEC):
+                    newest_ok = max(merged) if merged else 0
+                    if newest_ok <= checked_at:
+                        until = checked_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                        if until > now and cur_until < until - 60:
+                            a["video_cooldown_until"] = int(until)
+                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                            wake_str = self.format_cooldown_wake(int(until), now)
+                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {saved_reason[:130]}"
+                            changed = True
             if changed:
                 self._persist_accounts()
+
+    @staticmethod
+    def _account_proxy_key(acc: dict) -> str:
+        proxy = acc.get("proxy")
+        if isinstance(proxy, dict):
+            server = str(proxy.get("server") or proxy.get("url") or "").strip().lower()
+            return server or "__direct__"
+        if isinstance(proxy, str) and proxy.strip():
+            return proxy.strip().lower()
+        return "__direct__"
 
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
+                     avoid_proxies: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
         """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先按 24h 已出片数最少均摊负载。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已尝试失败的账号）。"""
@@ -470,14 +577,20 @@ class Store:
                 healthy = [a for a in live if a.get("ok") is not False]
                 candidates = healthy if healthy else live
 
+            avoid_p = set(avoid_proxies or ())
             if is_video:
                 candidates.sort(key=lambda a: (
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
                     len(self._prune_video_ts(a, now)),
                     a.get("last_used") or 0.0,
                     a.get("use_count") or 0,
                 ))
             else:
-                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+                candidates.sort(key=lambda a: (
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
+                    a.get("last_used") or 0.0,
+                    a.get("use_count") or 0,
+                ))
 
             acc = candidates[0]
             self._sticky_id = acc["id"]

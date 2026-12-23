@@ -17,13 +17,17 @@ def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
     names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy", "_media_quota_exhausted", "_click_builtin_option", "_open_video_viewer"}
+             "_media_progress_pending", "_media_completion_claim", "_media_service_busy",
+             "_media_quota_exhausted", "_click_builtin_option", "_open_video_viewer"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
         isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and (
-            t.id.startswith("_SERVICE_BUSY") or t.id.startswith("_QUOTA_EXHAUSTED"))
+            t.id.startswith("_SERVICE_BUSY") or t.id.startswith("_QUOTA_EXHAUSTED")
+            or t.id.startswith("_MEDIA_") or t.id == "_COMPLETION_CLAIM_GRACE_SEC")
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],
+                     keywords=[], body=[ast.Pass()], decorator_list=[]),
+        ast.ClassDef(name="MuseDeliveryError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="MuseModelRefusalError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
@@ -41,7 +45,7 @@ def load_waiter(path):
 
 
 def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False,
-             viewer=None, option_click="", wrapper=False):
+             viewer=None, option_click="", wrapper=False, card=None, tail=None):
     scope = load_waiter(source)
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
@@ -50,7 +54,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     waiter = scope["Waiter"]()
     def state(_script):
         current = later_text[1] if later_text and clock.now >= later_text[0] else text
-        return json.dumps({"cnt": 1, "txt": current, "tail": current,
+        return json.dumps({"cnt": 1, "txt": current, "tail": current if tail is None else tail,
                            "stop": clock.now < stop_until, "path": "/thread/fixture"})
     waiter.page = SimpleNamespace(js=state)
     waiter._scroll_bottom = lambda: None
@@ -58,6 +62,8 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
         if ready_at is not None and clock.now >= ready_at:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:result",
                      "vSrc": "blob:result", "hasVideo": True, "w": 720, "h": 1280}]
+        if card:
+            return [card]
         if cover:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:cover",
                      "vSrc": "", "hasVideo": False, "w": 720, "h": 1280,
@@ -89,13 +95,19 @@ def cases(source):
     result = {}
     for label, text in (("cn_claim", cn), ("cn_claim_first_frame", first_frame),
                         ("cn_ready", "视频生成好了，时长6秒。"),
+                        ("cn_deliverable_ready", "全新生成 6 秒视频，不参考历史内容。 成品好了：6 秒视频里，一颗光泽的蓝色球在干净的白色地板上平稳滚动，无人物、无文字、无对白。"),
                         ("cn_short", "已生成，等待附件加载。"),
                         ("en_claim", en), ("en_ready", "Your video is ready."),
                         ("verified_report", "verified generated artifact")):
-        for delay in (15, 30, 60):
+        for delay in (15, 25, 30):
             result[f"{label}_{delay}"] = scenario(source, text, ready_at=delay)
-    result["claim_no_attachment"] = scenario(source, cn, ready_at=None, timeout=45)
-    result["first_frame_no_attachment"] = scenario(source, first_frame, ready_at=None, timeout=45)
+    result["claim_no_attachment"] = scenario(source, cn, ready_at=None, timeout=90)
+    result["deliverable_no_attachment"] = scenario(
+        source,
+        "全新生成 6 秒视频，不参考历史内容。 成品好了：6 秒视频里，一颗光泽的蓝色球在干净的白色地板上平稳滚动。",
+        ready_at=None, timeout=90,
+    )
+    result["first_frame_no_attachment"] = scenario(source, first_frame, ready_at=None, timeout=90)
     result["claim_only_cover"] = scenario(source, cn, ready_at=None, timeout=45, cover=True)
     # 新版封面附件（data-hatch-video-wrapper）：查看器取到真源才交付，取不到继续等到超时
     result["cover_viewer_resolved"] = scenario(source, cn, ready_at=None, timeout=45, cover=True,
@@ -140,13 +152,48 @@ def main():
         print(json.dumps(cases(sys.argv[2]), ensure_ascii=False, sort_keys=True))
         return
     source = ROOT / "engine.py"
+    # #98: the first assistant bubble can be a progress acknowledgement.
+    notices = [
+        "好的，正在按你的 brief 生成：16:9 横屏、严格 5 秒，橙色小猫在阳光明媚的草地上慢慢走动，纯文本全新生成、不参考任何历史图片。 生成完成后我会直接把成品视频发给你。",
+        "收到，正在生成这段 5 秒横屏视频。",
+        "正在生成，16:9 横屏、5 秒，橙色小猫在阳光明媚的草地上慢慢走动。生成好了我直接发给你。",
+        "已按纯文本全新生成启动，完成后交付。",
+        "I'm generating your video now.",
+    ]
+    for notice, delay in zip(notices, [100, 450, 120, 80, 300]):
+        v = scenario(source, notice, ready_at=delay, timeout=600, tail="上一轮：已达到上限")
+        assert v["outcome"] == "video" and v["elapsed"] >= delay, v
+    assert scenario(source, notices[0], ready_at=None)["outcome"] == "timeout"
+    placeholder = {"tid": "hatch-chat-attachment-presentation-video", "src": ""}
+    doc = {"tid": "hatch-chat-attachment-presentation-file", "src": "blob:brief"}
+    assert scenario(source, "请查看附件", card=placeholder)["outcome"] == "video"
+    assert scenario(source, "请查看附件", ready_at=None, card=placeholder)["outcome"] == "timeout"
+    for text, outcome in [
+        ("已按你的要求生成脚本，以下是分镜清单。", "MuseModelRefusalError"),
+        ("已开始生成视频，但服务暂时不可用。", "MuseServiceBusyError"),
+        ("已按要求生成视频，但未能提供视频。", "MuseModelRefusalError"),
+        ("需要我按这个方案生成视频吗？", "MuseModelRefusalError"),
+        ("Scheduled task: generating your video", "MuseGenerationError"),
+        ("This message couldn’t be displayed.", "MuseGenerationError"),
+        ("视频生成失败。", "MuseModelRefusalError"),
+        ("Muse: You've reached your weekly video generation limit. Upgrade now to create more videos.", "MuseQuotaExhaustedError"),
+        ("本周视频生成次数已达到上限", "MuseQuotaExhaustedError"),
+    ]:
+        v = scenario(source, notices[0], later_text=(15, text), ready_at=None, card=doc)
+        assert v["outcome"] == outcome and 15 <= v["elapsed"] < 30, (text, v)
+        if outcome == "MuseQuotaExhaustedError":
+            assert "周额度" in v["error"], v
+    print("PASS: progress, 450s delivery, placeholder, document, weekly limit and later errors")
     result = cases(source)
     for name, item in result.items():
-        if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):
+        if name.startswith(("cn_claim_", "cn_ready_", "cn_deliverable_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):
             assert item["outcome"] == "video", (name, item)
             assert item["elapsed"] >= int(name.rsplit("_", 1)[1]), (name, item)
-        elif name in ("claim_no_attachment", "claim_only_cover", "cover_viewer_unavailable", "first_frame_no_attachment"):
-
+        elif name in ("claim_no_attachment", "deliverable_no_attachment", "first_frame_no_attachment"):
+            # Completion claim with no video card after 30s grace window raises retryable MuseGenerationError
+            assert item["outcome"] == "MuseGenerationError", (name, item)
+            assert 30 <= item["elapsed"] < 35, (name, item)
+        elif name in ("claim_only_cover", "cover_viewer_unavailable"):
             assert item["outcome"] == "timeout" and 45 <= item["elapsed"] < 46, (name, item)
         elif name == "cover_viewer_resolved":
             assert item["outcome"] == "video" and item["vSrc"] == "blob:viewer", (name, item)

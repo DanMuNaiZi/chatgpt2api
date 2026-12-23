@@ -273,10 +273,11 @@ class MySQLStore(Store):
 
     def record_video_success(self, aid: str):
         with _LOCK:
-            super().record_video_success(aid)
+            completed_at = super().record_video_success(aid)
             item = super().get_account(aid)
             if item:
                 self._upsert_account(item)
+            return completed_at
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
