@@ -45,7 +45,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/muse-all-in-one' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/muse-all-in-one' || github.ref == 'refs/heads/codex/muse-1619-update' || startsWith(github.ref, 'refs/tags/v') }}
             type=ref,event=tag
             type=sha
             type=semver,pattern={{version}}
