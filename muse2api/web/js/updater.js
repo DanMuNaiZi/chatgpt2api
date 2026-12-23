@@ -102,7 +102,7 @@ async function upgradeNow(){
     const waitReady = async () => {
       tries++;
       try{
-        const hr = await fetch('/healthz?t=' + Date.now(), {cache: 'no-store'});
+        const hr = await fetch(musePath('/healthz?t=' + Date.now()), {cache: 'no-store'});
         if (hr.ok) { location.reload(); return; }
       }catch(_){}
       if (tries < 20) setTimeout(waitReady, 1000);

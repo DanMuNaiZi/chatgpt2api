@@ -1,9 +1,21 @@
 /* ================= 基础 ================= */
 const $ = id => document.getElementById(id);
 const KEY_STORE = 'muse2api_key';
+const MUSE_PATH_PREFIX = location.pathname === '/muse' || location.pathname.startsWith('/muse/')
+  ? '/muse'
+  : '';
+
+function musePath(path){
+  if (!MUSE_PATH_PREFIX || !path || !path.startsWith('/')
+      || path === MUSE_PATH_PREFIX || path.startsWith(MUSE_PATH_PREFIX + '/')) {
+    return path;
+  }
+  return MUSE_PATH_PREFIX + path;
+}
+
 let KEY = localStorage.getItem(KEY_STORE) || new URLSearchParams(location.search).get('key') || '';
 $('key').value = KEY;
-$('dBase').textContent = location.origin + '/v1';
+$('dBase').textContent = location.origin + MUSE_PATH_PREFIX + '/' + 'v1';
 
 /* 登录状态：控制提示条和 Key 输入框高亮 */
 let authOK = null;
@@ -38,7 +50,7 @@ async function saveKey(remember = true){
   }
   // Validate before replacing a working key or writing to browser storage.
   try {
-    const r = await fetch('/admin/status', {headers:{Authorization:'Bearer ' + candidate}});
+    const r = await fetch(musePath('/admin/status'), {headers:{Authorization:'Bearer ' + candidate}});
     if (attempt !== keyAttempt) return;
     if (r.status === 401){
       $('key').value = KEY;
@@ -76,9 +88,17 @@ async function api(path, opts){
   opts = opts || {};
   opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
   const requestKey = KEY;
-  const checksAuth = ['/admin/status', '/admin/accounts', '/admin/apikey'].includes(path);
+  const pathPrefix = typeof MUSE_PATH_PREFIX === 'string' ? MUSE_PATH_PREFIX : '';
+  const authPath = pathPrefix && path.startsWith(pathPrefix + '/')
+    ? path.slice(pathPrefix.length)
+    : path;
+  const checksAuth = ['/admin/status', '/admin/accounts', '/admin/apikey'].includes(authPath);
   if (requestKey) opts.headers['Authorization'] = 'Bearer ' + requestKey;
-  const r = await fetch(path, opts);
+  const requestPath = pathPrefix && path && path.startsWith('/')
+    && path !== pathPrefix && !path.startsWith(pathPrefix + '/')
+    ? pathPrefix + path
+    : path;
+  const r = await fetch(requestPath, opts);
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch(e){ data = null; }
   // Public update checks, proxy errors and responses for previous keys cannot prove login.
@@ -217,10 +237,14 @@ function renderKey(){
 function toggleKey(){ keyShown = !keyShown; renderKey(); }
 
 function buildCmd(baseUrl){
-  const root = (baseUrl || location.origin)
-    .replace(new RegExp('/v1/?$'), '')
-    .replace(/\/+$/, '');
+  const root = stripApiVersion(baseUrl || location.origin);
   return `python get_muse_cookie.py --base ${root} --key ${realKey || '你的API_KEY'} --label muse-01`;
+}
+
+function stripApiVersion(baseUrl){
+  const value = String(baseUrl || location.origin).replace(/\/+$/, '');
+  const suffix = '/' + 'v1';
+  return (value.endsWith(suffix) ? value.slice(0, -suffix.length) : value).replace(/\/+$/, '');
 }
 
 async function copyText(v){
@@ -244,8 +268,7 @@ async function copyExKey(){ await copyText($('exKey').value); }
 
 /* 扩展方案：把 BASE URL / API Key 填进页面上的复制框 */
 function fillExtFields(baseUrl){
-  const root = (baseUrl || location.origin)
-    .replace(new RegExp('/v1/?$', 'i'), '').replace(/\/+$/, '');
+  const root = stripApiVersion(baseUrl || location.origin);
   if ($('exBase')) $('exBase').value = root;
   if ($('exKey')) $('exKey').value = realKey || '';
 }
